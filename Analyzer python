@@ -1,0 +1,548 @@
+# -*- coding: utf-8 -*-
+"""
+⚽ Analizador de jugadas de fútbol - Notación estilo ajedrez
+Versión final v4:
+  - Detector mejorado (flujo óptico + movimiento en zona central)
+  - Deduplicación de repeticiones (no cuenta la misma jugada 2 veces)
+  - Clasificación relativa por ranking
+  - Barra de progreso y ventana que no se cierra
+"""
+
+import os
+import sys
+import time
+import traceback
+from datetime import datetime
+
+# ============================================================
+# IMPORTS CON MENSAJES CLAROS
+# ============================================================
+try:
+    import cv2
+except ImportError:
+    print("❌ Falta OpenCV. Instalalo con:")
+    print("   pip install opencv-python")
+    input("\nPresioná ENTER para salir...")
+    sys.exit(1)
+
+try:
+    import numpy as np
+except ImportError:
+    print("❌ Falta NumPy. Instalalo con:")
+    print("   pip install numpy")
+    input("\nPresioná ENTER para salir...")
+    sys.exit(1)
+
+
+# ============================================================
+# NOTACIÓN Y SÍMBOLOS
+# ============================================================
+NOTACION_AJEDREZ = {
+    "!!": ("Jugada Brillante",   "★★★", "Movimiento espectacular, digno de genio"),
+    "!":  ("Jugada Buena",       "★★",  "Movimiento sólido y efectivo"),
+    "!?": ("Jugada Interesante", "★",   "Movimiento creativo pero arriesgado"),
+    "⌐":  ("Jugada Tranquila",   "—",   "Jugada posicional, sin alardes"),
+    "?!": ("Jugada Dudosa",      "?",   "Movimiento cuestionable"),
+    "?":  ("Jugada Mala",        "✗",   "Error claro"),
+    "??": ("Jugada Muy Mala",    "✗✗",  "Error grave o garrafal"),
+}
+
+SIMBOLOS_ACCION = {
+    "gol":          "♛",
+    "asistencia":   "♜",
+    "regate":       "♝",
+    "pase_clave":   "♞",
+    "recuperacion": "♟",
+    "disparo":      "♚",
+    "falta":        "✗",
+    "perdida":      "□",
+}
+
+
+# ============================================================
+# UTILIDADES DE IMAGEN
+# ============================================================
+def preparar_frame(f, ancho_max=640):
+    """Reduce resolución y pasa a gris (más rápido y robusto)."""
+    h, w = f.shape[:2]
+    if w > ancho_max:
+        escala = ancho_max / float(w)
+        f = cv2.resize(f, (ancho_max, int(h * escala)))
+    return cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+
+
+def hash_perceptual(gray, tam=16):
+    """Hash perceptual (dHash) de una imagen gris. Devuelve string hex."""
+    small = cv2.resize(gray, (tam + 1, tam))
+    diff = small[:, 1:] > small[:, :-1]
+    bits = ''.join('1' if b else '0' for b in diff.flatten())
+    return hex(int(bits, 2))[2:].zfill(tam * tam // 4)
+
+
+def distancia_hash(h1, h2):
+    """Distancia de Hamming entre dos hashes hex."""
+    if len(h1) != len(h2):
+        return 999
+    n1 = int(h1, 16)
+    n2 = int(h2, 16)
+    return bin(n1 ^ n2).count('1')
+
+
+def frames_similares(h1, h2, umbral=12):
+    """True si dos hashes son similares (posible repetición)."""
+    return distancia_hash(h1, h2) <= umbral
+
+
+# ============================================================
+# ANÁLISIS DE VIDEO — v3 con flujo óptico y deduplicación
+# ============================================================
+def analizar_video(ruta_video):
+    """Analiza el video detectando jugadas únicas (sin contar repeticiones)."""
+    if not os.path.exists(ruta_video):
+        raise FileNotFoundError(f"No se encontró el archivo: {ruta_video}")
+
+    cap = cv2.VideoCapture(ruta_video)
+    if not cap.isOpened():
+        cap.release()
+        raise ValueError(
+            f"No se pudo abrir el video: {ruta_video}\n"
+            "Puede tener un códec no soportado. Convertilo con:\n"
+            "   ffmpeg -i original.mp4 -c:v libx264 partido_fixed.mp4"
+        )
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames <= 0:
+        cap.release()
+        raise ValueError("El video no tiene frames legibles.")
+
+    duracion = total_frames / fps
+    print("   📊 Analizando frames (flujo óptico)...")
+
+    ret, frame_prev = cap.read()
+    if not ret or frame_prev is None:
+        cap.release()
+        raise ValueError("No se pudo leer el primer frame.")
+
+    gray_prev = preparar_frame(frame_prev, 640)
+    gray_prev = cv2.GaussianBlur(gray_prev, (21, 21), 0)
+
+    # Métricas por frame
+    mov_por_frame = []      # magnitud de flujo óptico
+    hist_por_frame = []     # correlación de histogramas (cortes)
+    hash_por_frame = []     # hash perceptual (repeticiones)
+    pelota_por_frame = []   # posición pelota
+
+    frame_idx = 1
+    hist_prev = cv2.calcHist([gray_prev], [0], None, [64], [0, 256])
+    hist_prev = cv2.normalize(hist_prev, hist_prev).flatten()
+    hash_por_frame.append(hash_perceptual(gray_prev))
+
+    while True:
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            break
+
+        gray = preparar_frame(frame, 640)
+        gray_blur = cv2.GaussianBlur(gray, (21, 21), 0)
+
+        # --- Flujo óptico (movimiento real, no solo cambio de píxeles) ---
+        # Calculamos flujo en zona central (ignora césped y bordes)
+        h, w = gray_blur.shape
+        y0, y1 = int(h * 0.15), int(h * 0.85)
+        x0, x1 = int(w * 0.15), int(w * 0.85)
+        roi_prev = gray_prev[y0:y1, x0:x1]
+        roi_curr = gray_blur[y0:y1, x0:x1]
+
+        # Flujo óptico denso (Farneback) — robusto para fútbol
+        try:
+            flow = cv2.calcOpticalFlowFarneback(
+                roi_prev, roi_curr, None,
+                pyr_scale=0.5, levels=3, winsize=15,
+                iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+            )
+            mag = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2)
+            # Movimiento = fracción de píxeles con flujo significativo
+            mov = float(np.sum(mag > 1.5)) / mag.size
+        except Exception:
+            # Fallback si falla el flujo óptico
+            diff = cv2.absdiff(roi_prev, roi_curr)
+            _, thresh = cv2.threshold(diff, 20, 255, cv2.THRESH_BINARY)
+            mov = float(np.sum(thresh > 0)) / thresh.size
+
+        mov_por_frame.append(mov)
+
+        # --- Histograma para detectar cortes ---
+        hist = cv2.calcHist([gray], [0], None, [64], [0, 256])
+        hist = cv2.normalize(hist, hist).flatten()
+        corr = cv2.compareHist(hist_prev.astype(np.float32),
+                               hist.astype(np.float32),
+                               cv2.HISTCMP_CORREL)
+        hist_por_frame.append(corr)
+        hist_prev = hist
+
+        # --- Hash perceptual para detectar repeticiones ---
+        hash_por_frame.append(hash_perceptual(gray))
+
+        # --- Pelota (blanca y brillante, zona central) ---
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (0, 0, 190), (180, 60, 255))
+        fh, fw = mask.shape
+        mask_c = np.zeros_like(mask)
+        mask_c[int(fh*0.15):int(fh*0.85), int(fw*0.15):int(fw*0.85)] = \
+            mask[int(fh*0.15):int(fh*0.85), int(fw*0.15):int(fw*0.85)]
+        ys, xs = np.where(mask_c > 0)
+        if len(xs) > 3:
+            pelota_por_frame.append((float(np.mean(xs)) / fw,
+                                     float(np.mean(ys)) / fh))
+        else:
+            pelota_por_frame.append(None)
+
+        gray_prev = gray_blur
+        frame_idx += 1
+
+        if frame_idx % 50 == 0:
+            pct = 100.0 * frame_idx / total_frames
+            print(f"\r   ⏳ Procesando... {pct:5.1f}%  "
+                  f"(frame {frame_idx}/{total_frames})", end="", flush=True)
+
+    print("\r   ✅ Frames leídos.                        ")
+    cap.release()
+
+    if not mov_por_frame:
+        return [], duracion
+
+    mov_arr = np.array(mov_por_frame)
+    corr_arr = np.array(hist_por_frame)
+
+    # ---- PASO 2: detectar CORTES de escena ----
+    print("   🎬 Detectando cortes y jugadas...")
+    umbral_corte = 0.70
+    cortes = [0]
+    for i in range(1, len(corr_arr)):
+        if corr_arr[i] < umbral_corte:
+            cortes.append(i)
+    cortes.append(len(mov_arr))
+
+    # ---- PASO 3: detectar PICOS dentro de cada escena ----
+    umbral_mov = np.percentile(mov_arr, 70)
+    umbral_mov = max(umbral_mov, 0.008)
+
+    jugadas = []
+    for k in range(len(cortes) - 1):
+        ini, fin = cortes[k], cortes[k + 1]
+        if fin - ini < int(fps * 0.5):   # escena < 0.5s → ignorar
+            continue
+
+        seg_mov = mov_arr[ini:fin]
+        ventana = max(3, int(fps * 0.4))
+        kernel = np.ones(ventana) / ventana
+        seg_suave = np.convolve(seg_mov, kernel, mode='same')
+
+        activo = seg_suave > umbral_mov
+
+        bloques = []
+        en_bloque = False
+        b_ini = 0
+        for i, a in enumerate(activo):
+            if a and not en_bloque:
+                b_ini = i
+                en_bloque = True
+            elif not a and en_bloque:
+                if i - b_ini >= int(fps * 0.5):
+                    bloques.append((b_ini, i))
+                en_bloque = False
+        if en_bloque and len(activo) - b_ini >= int(fps * 0.5):
+            bloques.append((b_ini, len(activo)))
+
+        for (b_ini, b_fin) in bloques:
+            abs_ini = ini + b_ini
+            abs_fin = ini + b_fin
+            seg = mov_arr[abs_ini:abs_fin]
+            pelotas = [p for p in pelota_por_frame[abs_ini:abs_fin] if p]
+
+            # Hash representativo: frame del medio del bloque
+            medio = abs_ini + (abs_fin - abs_ini) // 2
+            hash_jugada = hash_por_frame[min(medio, len(hash_por_frame) - 1)]
+
+            jugadas.append({
+                "inicio": round(abs_ini / fps, 1),
+                "fin": round(abs_fin / fps, 1),
+                "movimiento_medio": float(np.mean(seg)),
+                "movimiento_pico": float(np.max(seg)),
+                "zona_pelota": (pelotas[len(pelotas)//2] if pelotas else None),
+                "hash": hash_jugada,
+                "tipo_deteccion": "escena" if len(cortes) > 3 else "pico",
+            })
+
+    # ---- PASO 4: fusionar jugadas muy cercanas ----
+    if len(jugadas) > 1:
+        fusionadas = [jugadas[0]]
+        for j in jugadas[1:]:
+            prev = fusionadas[-1]
+            if j["inicio"] - prev["fin"] < 1.0:
+                prev["fin"] = j["fin"]
+                prev["movimiento_medio"] = (prev["movimiento_medio"] +
+                                            j["movimiento_medio"]) / 2
+                prev["movimiento_pico"] = max(prev["movimiento_pico"],
+                                              j["movimiento_pico"])
+            else:
+                fusionadas.append(j)
+        jugadas = fusionadas
+
+    # ---- PASO 5: DEDUPLICAR REPETICIONES ----
+    # Si dos jugadas tienen hash similar → es la misma jugada repetida
+    print(f"   🔁 Analizando {len(jugadas)} candidatas (buscando repeticiones)...")
+    unicas = []
+    repetidas = 0
+    for j in jugadas:
+        es_repetida = False
+        for u in unicas:
+            if frames_similares(j["hash"], u["hash"], umbral=12):
+                # Misma jugada: conservar la de mayor movimiento
+                if j["movimiento_pico"] > u["movimiento_pico"]:
+                    u.update(j)
+                es_repetida = True
+                repetidas += 1
+                break
+        if not es_repetida:
+            unicas.append(j)
+
+    print(f"   ✅ {len(unicas)} jugadas únicas "
+          f"({repetidas} repeticiones descartadas)")
+
+    jugadas = unicas
+
+    # ---- PASO 6: descartar jugadas con muy poco movimiento ----
+    if jugadas:
+        movs = [j["movimiento_medio"] for j in jugadas]
+        mediana = np.median(movs)
+        jugadas = [j for j in jugadas if j["movimiento_medio"] >= mediana * 0.4]
+
+    # ---- DEBUG ----
+    print(f"   🔍 DEBUG: cortes={len(cortes)-1}, "
+          f"umbral_mov={umbral_mov:.4f}, "
+          f"mov_medio={np.mean(mov_arr):.4f}, "
+          f"mov_max={np.max(mov_arr):.4f}, "
+          f"repetidas={repetidas}")
+
+    print(f"   ✅ {len(jugadas)} jugadas únicas finales.")
+    return jugadas, duracion
+
+
+# ============================================================
+# CLASIFICACIÓN RELATIVA AL VIDEO
+# ============================================================
+def calcular_stats_video(jugadas):
+    if not jugadas:
+        return {"mov_min": 0.0, "mov_max": 0.1}
+    movs = [j["movimiento_medio"] for j in jugadas]
+    picos = [j["movimiento_pico"] for j in jugadas]
+    todos = movs + picos
+    return {
+        "mov_min": float(np.min(todos)),
+        "mov_max": float(np.max(todos)),
+    }
+
+
+def calcular_score(metricas, stats_video, accion_manual=None):
+    mov = metricas["movimiento_medio"]
+    pico = metricas["movimiento_pico"]
+    rango = max(stats_video["mov_max"] - stats_video["mov_min"], 1e-6)
+    mov_norm = max(0.0, min(1.0, (mov - stats_video["mov_min"]) / rango))
+    pico_norm = max(0.0, min(1.0, (pico - stats_video["mov_min"]) / rango))
+    score = (mov_norm * 0.6 + pico_norm * 0.4) * 100
+
+    if accion_manual:
+        bonuses = {"gol": 95, "asistencia": 85, "regate": 75,
+                   "pase_clave": 70, "disparo": 65, "recuperacion": 55}
+        penal = {"perdida": 30, "falta": 25}
+        if accion_manual in bonuses:
+            score = max(score, bonuses[accion_manual])
+        elif accion_manual in penal:
+            score = min(score, penal[accion_manual])
+    return round(score, 1)
+
+
+# ============================================================
+# REPORTE — ranking por percentil
+# ============================================================
+def generar_reporte(jugadas, duracion, acciones_manuales=None, salida="reporte.txt"):
+    acciones_manuales = acciones_manuales or {}
+    stats = calcular_stats_video(jugadas)
+
+    scores = []
+    for i, j in enumerate(jugadas, 1):
+        accion = acciones_manuales.get(i, None)
+        scores.append(calcular_score(j, stats, accion))
+
+    n = len(scores)
+    asignacion = {}
+    if n > 0:
+        ranking = sorted(range(n), key=lambda i: scores[i], reverse=True)
+        for pos, idx in enumerate(ranking):
+            pct = 100.0 * (n - pos) / n
+            if pct >= 87:   asignacion[idx] = "!!"
+            elif pct >= 75: asignacion[idx] = "!"
+            elif pct >= 62: asignacion[idx] = "!?"
+            elif pct >= 50: asignacion[idx] = "⌐"
+            elif pct >= 37: asignacion[idx] = "?!"
+            elif pct >= 25: asignacion[idx] = "?"
+            else:           asignacion[idx] = "??"
+
+    lineas = []
+    lineas.append("=" * 65)
+    lineas.append("   ⚽ ANÁLISIS DE VIDEO - NOTACIÓN ESTILO AJEDREZ ♟")
+    lineas.append("=" * 65)
+    lineas.append(f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    lineas.append(f"Duración del video: {duracion:.1f} segundos")
+    lineas.append(f"Jugadas únicas detectadas: {len(jugadas)}")
+    lineas.append("=" * 65)
+
+    if not jugadas:
+        lineas.append("\n⚠️  No se detectaron jugadas.")
+    else:
+        for i, j in enumerate(jugadas, 1):
+            accion = acciones_manuales.get(i, None)
+            notacion = asignacion[i - 1]
+            nombre, estrellas, descripcion = NOTACION_AJEDREZ[notacion]
+            simbolo = SIMBOLOS_ACCION.get(accion, {
+                "!!": "♛", "!": "♜", "!?": "♞",
+                "⌐": "♟", "?!": "♙", "?": "✗", "??": "✗✗",
+            }.get(notacion, "♟"))
+
+            lineas.append(f"\n▶ JUGADA #{i}  [{j['inicio']}s - {j['fin']}s]")
+            lineas.append(f"   Símbolo:  {simbolo}  ({notacion})")
+            lineas.append(f"   Nivel:    {nombre} {estrellas}")
+            lineas.append(f"   Score:    {scores[i-1]}/100")
+            lineas.append(f"   Acción:   {accion if accion else 'no especificada'}")
+            lineas.append(f"   Detalle:  {descripcion}")
+            lineas.append(f"   Movimiento: medio={j['movimiento_medio']:.4f}, "
+                          f"pico={j['movimiento_pico']:.4f}")
+            if j.get("zona_pelota"):
+                cx, cy = j["zona_pelota"]
+                lineas.append(f"   Pelota aprox: x={cx:.2f}, y={cy:.2f} (0-1)")
+
+    lineas.append("\n" + "=" * 65)
+    lineas.append(" Leyenda:")
+    for k, (n_, e, d) in NOTACION_AJEDREZ.items():
+        lineas.append(f"   {k:3s}  {e:4s}  {n_:22s} — {d}")
+    lineas.append("=" * 65)
+
+    texto = "\n".join(lineas)
+    try:
+        with open(salida, "w", encoding="utf-8") as f:
+            f.write(texto)
+    except Exception as e:
+        print(f"⚠️ No se pudo guardar el reporte: {e}")
+    return texto
+
+
+# ============================================================
+# SELECCIÓN DE VIDEO
+# ============================================================
+def elegir_video():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        ruta = filedialog.askopenfilename(
+            title="Elegí el video de fútbol",
+            filetypes=[
+                ("Videos", "*.mp4 *.avi *.mov *.mkv *.wmv"),
+                ("Todos", "*.*"),
+            ],
+        )
+        root.destroy()
+        return ruta
+    except Exception:
+        print("⚠️ No se pudo abrir el diálogo gráfico.")
+        return input("Ruta del video (o ENTER para cancelar): ").strip()
+
+
+# ============================================================
+# MAIN
+# ============================================================
+def main():
+    print("⚽ Analizador de jugadas de fútbol — Notación ajedrez ♟")
+    print("-" * 60)
+
+    if len(sys.argv) >= 2:
+        ruta = sys.argv[1]
+    else:
+        ruta = elegir_video()
+        if not ruta:
+            print("Cancelado.")
+            return
+
+    try:
+        print(f"🎬 Analizando: {ruta}")
+        jugadas, dur = analizar_video(ruta)
+
+        if not jugadas:
+            print("⚠️  No se detectaron jugadas.")
+        else:
+            print(f"✅ {len(jugadas)} jugadas únicas en {dur:.1f}s")
+
+        acciones = {
+            # 1: "gol",
+            # 2: "asistencia",
+            # 3: "regate",
+        }
+
+        reporte = generar_reporte(jugadas, dur, acciones, "reporte_futbol.txt")
+        print("\n" + reporte)
+        print("\n📄 Reporte guardado en: reporte_futbol.txt")
+
+    except FileNotFoundError as e:
+        print(f"❌ {e}")
+    except ValueError as e:
+        print(f"❌ {e}")
+    except cv2.error as e:
+        print(f"❌ Error de OpenCV: {e}")
+    except Exception as e:
+        print(f"❌ Error inesperado: {e}")
+        print("\n--- Traceback completo ---")
+        traceback.print_exc()
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+def _sin_consola():
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetConsoleWindow() == 0
+    except Exception:
+        return False
+
+
+if __name__ == "__main__":
+    if _sin_consola():
+        import subprocess
+        subprocess.Popen(
+            ["cmd", "/k", sys.executable, os.path.abspath(__file__)],
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        sys.exit(0)
+
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n⛔ Cancelado por el usuario.")
+    except Exception as e:
+        print(f"\n❌ Error fatal: {e}")
+        traceback.print_exc()
+    finally:
+        print("\n" + "=" * 60)
+        print("✅ Análisis terminado. La ventana queda abierta.")
+        print("   Cerrá con la X de la esquina o Ctrl+C.")
+        print("=" * 60)
+        while True:
+            try:
+                input()
+            except (EOFError, KeyboardInterrupt):
+                break
